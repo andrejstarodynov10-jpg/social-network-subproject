@@ -1,27 +1,29 @@
-"""Пароли и токены сессий (только стандартная библиотека)."""
 import hashlib
-import hmac
 import secrets
 
-ITERATIONS = 200_000
+from pwdlib import PasswordHash
+
+# Argon2 — современный алгоритм хеширования паролей (рекомендован в документации FastAPI)
+_password_hash = PasswordHash.recommended()
+
+# «Пустышка» для проверки несуществующего логина: время ответа не выдаёт, есть ли такой логин
+DUMMY_HASH = _password_hash.hash("dummy-password")
 
 
 def hash_password(password: str) -> str:
-    salt = secrets.token_bytes(16)
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, ITERATIONS)
-    return f"pbkdf2_sha256${ITERATIONS}${salt.hex()}${digest.hex()}"
+    return _password_hash.hash(password)
 
 
-def verify_password(password: str, stored: str) -> bool:
-    try:
-        _algo, iterations, salt_hex, digest_hex = stored.split("$")
-        digest = hashlib.pbkdf2_hmac(
-            "sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), int(iterations)
-        )
-    except (ValueError, TypeError):
-        return False
-    return hmac.compare_digest(digest.hex(), digest_hex)
+def verify_password(password: str, password_hash: str) -> bool:
+    return _password_hash.verify(password, password_hash)
 
 
-def new_session_token() -> str:
+def generate_token() -> str:
+    """Случайный токен сессии. Он уходит в cookie браузера."""
     return secrets.token_urlsafe(32)
+
+
+def hash_token(token: str) -> str:
+    """В базе хранится только хеш токена (SHA-256, 64 символа):
+    даже если базу украдут, по ней нельзя войти в чужой аккаунт."""
+    return hashlib.sha256(token.encode()).hexdigest()

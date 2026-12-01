@@ -1,17 +1,20 @@
-"""Удаление комментария (общее для постов и новостей)."""
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.orm import Session
 
-from .. import services
-from ..deps import CurrentUser
-from ..storage import db
+from app.database import get_db
+from app.deps import CurrentUser
+from app.models import Comment
 
 router = APIRouter(prefix="/api/comments", tags=["comments"])
 
 
 @router.delete("/{comment_id}", status_code=204)
-async def delete_comment(comment_id: int, me: CurrentUser):
-    comment = services.get_or_404(db.data["comments"], comment_id, "Комментарий")
-    if comment["author_id"] != me["id"] and me["role"] != "admin":
-        raise HTTPException(status_code=403, detail="Можно удалять только свои комментарии")
-    db.data["comments"].remove(comment)
-    db.save()
+def delete_comment(comment_id: int, user: CurrentUser, db: Session = Depends(get_db)):
+    """Один адрес удаления и для комментариев к постам, и для комментариев к новостям."""
+    comment = db.get(Comment, comment_id)
+    if comment is None:
+        raise HTTPException(status_code=404, detail="Комментарий не найден")
+    if user.role != "admin" and comment.author_id != user.id:
+        raise HTTPException(status_code=403, detail="Недостаточно прав")
+    db.delete(comment)
+    db.commit()

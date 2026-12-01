@@ -1,131 +1,123 @@
-"""Вспомогательные функции: поиск в данных и превращение записей в ответы API."""
-from datetime import datetime, timezone
+"""Вспомогательные функции: сборка ответов с подсчётом лайков и комментариев, работа с картинками."""
+from uuid import uuid4
 
-from fastapi import HTTPException
+from fastapi import HTTPException, UploadFile
+from sqlalchemy import exists, func, select
+from sqlalchemy.orm import Session, joinedload
 
-from .storage import db
-
-
-def now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
-def find(collection: list, item_id: int):
-    for item in collection:
-        if item["id"] == item_id:
-            return item
-    return None
+from app.config import settings
+from app.models import Comment, News, Post, PostLike
+from app.schemas import AuthorOut, CommentOut, NewsOut, PostOut
 
 
-def get_or_404(collection: list, item_id: int, what: str):
-    item = find(collection, item_id)
-    if item is None:
-        raise HTTPException(status_code=404, detail=f"{what} не найден(а)")
-    return item
+# ---------- Посты ----------
+def post_select(current_user_id: int):
+    """Запрос постов сразу с числом лайков, числом комментариев и признаком «лайкнул я»."""
+    likes_count = (
+        select(func.count(PostLike.user_id)).where(PostLike.post_id == Post.id).correlate(Post).scalar_subquery()
+    )
+    comments_count = (
+        select(func.count(Comment.id)).where(Comment.post_id == Post.id).correlate(Post).scalar_subquery()
+    )
+    liked_by_me = exists().where(PostLike.post_id == Post.id, PostLike.user_id == current_user_id).correlate(Post)
+    return select(Post, likes_count, comments_count, liked_by_me).options(joinedload(Post.author))
 
 
-# ---------- Преобразование записей в ответы ----------
-
-def author_out(user_id: int) -> dict:
-    user = find(db.data["users"], user_id)
-    return {"id": user["id"], "username": user["username"], "display_name": user["display_name"]}
-
-
-def user_out(user: dict) -> dict:
-    return {
-        "id": user["id"],
-        "username": user["username"],
-        "display_name": user["display_name"],
-        "bio": user["bio"],
-        "role": user["role"],
-        "created_at": user["created_at"],
-    }
-
-
-def comments_count(target_type: str, target_id: int) -> int:
-    return sum(
-        1
-        for c in db.data["comments"]
-        if c["target_type"] == target_type and c["target_id"] == target_id
+def to_post_out(row) -> PostOut:
+    post, likes_count, comments_count, liked_by_me = row
+    return PostOut(
+        id=post.id,
+        text=post.text,
+        created_at=post.created_at,
+        author=AuthorOut.model_validate(post.author),
+        likes_count=likes_count,
+        liked_by_me=bool(liked_by_me),
+        comments_count=comments_count,
     )
 
 
-def post_out(post: dict, me: dict) -> dict:
-    return {
-        "id": post["id"],
-        "text": post["text"],
-        "created_at": post["created_at"],
-        "author": author_out(post["author_id"]),
-        "likes_count": len(post["likes"]),
-        "liked_by_me": me["id"] in post["likes"],
-        "comments_count": comments_count("post", post["id"]),
-    }
+def get_post_out(db: Session, post_id: int, current_user_id: int) -> PostOut | None:
+    row = db.execute(post_select(current_user_id).where(Post.id == post_id)).first()
+    return to_post_out(row) if row else None
 
 
-def comment_out(comment: dict) -> dict:
-    return {
-        "id": comment["id"],
-        "text": comment["text"],
-        "created_at": comment["created_at"],
-        "author": author_out(comment["author_id"]),
-    }
+# ---------- Комментарии ----------
+def list_comments(db: Session, condition) -> list[CommentOut]:
+    """Комментарии по условию (к посту или к новости), старые сверху."""
+    comments = db.scalars(
+        select(Comment)
+        .options(joinedload(Comment.author))
+        .where(condition)
+        .order_by(Comment.created_at, Comment.id)
+    ).all()
+    return [CommentOut.model_validate(comment) for comment in comments]
 
 
-def news_out(news: dict) -> dict:
-    image = news["image"]
-    return {
-        "id": news["id"],
-        "title": news["title"],
-        "text": news["text"],
-        "category": news["category"],
-        "image_url": f"/uploads/{image}" if image else None,
-        "created_at": news["created_at"],
-        "updated_at": news["updated_at"],
-        "author": author_out(news["author_id"]),
-        "comments_count": comments_count("news", news["id"]),
-    }
+def create_comment(db: Session, author_id: int, text: str, post_id: int | None = None, news_id: int | None = None) -> CommentOut:
+    comment = Comment(text=text, author_id=author_id, post_id=post_id, news_id=news_id)
+    db.add(comment)
+    db.commit()
+    db.refresh(comment)
+    return CommentOut.model_validate(comment)
 
 
-def announcement_out(announcement: dict) -> dict:
-    return {
-        "id": announcement["id"],
-        "title": announcement["title"],
-        "text": announcement["text"],
-        "created_at": announcement["created_at"],
-        "author": author_out(announcement["author_id"]),
-    }
+# ---------- Новости ----------
+def news_select():
+    comments_count = (
+        select(func.count(Comment.id)).where(Comment.news_id == News.id).correlate(News).scalar_subquery()
+    )
+    return select(News, comments_count).options(joinedload(News.author))
 
 
-# ---------- Комментарии (общие для постов и новостей) ----------
-
-def list_comments(target_type: str, target_id: int) -> list[dict]:
-    items = [
-        c
-        for c in db.data["comments"]
-        if c["target_type"] == target_type and c["target_id"] == target_id
-    ]
-    items.sort(key=lambda c: c["id"])
-    return [comment_out(c) for c in items]
-
-
-def add_comment(target_type: str, target_id: int, author_id: int, text: str) -> dict:
-    comment = {
-        "id": db.next_id("comments"),
-        "target_type": target_type,
-        "target_id": target_id,
-        "author_id": author_id,
-        "text": text,
-        "created_at": now_iso(),
-    }
-    db.data["comments"].append(comment)
-    db.save()
-    return comment_out(comment)
+def to_news_out(row) -> NewsOut:
+    news, comments_count = row
+    return NewsOut(
+        id=news.id,
+        title=news.title,
+        text=news.text,
+        category=news.category,
+        image_url=f"/uploads/{news.image_path}" if news.image_path else None,
+        created_at=news.created_at,
+        updated_at=news.updated_at,
+        author=AuthorOut.model_validate(news.author),
+        comments_count=comments_count,
+    )
 
 
-def remove_comments_of(target_type: str, target_id: int) -> None:
-    """Удаляет все комментарии к посту или новости (без сохранения файла)."""
-    db.data["comments"] = [
-        c
-        for c in db.data["comments"]
-        if not (c["target_type"] == target_type and c["target_id"] == target_id)
-    ]
+def get_news_out(db: Session, news_id: int) -> NewsOut | None:
+    row = db.execute(news_select().where(News.id == news_id)).first()
+    return to_news_out(row) if row else None
+
+
+# ---------- Картинки ----------
+def detect_image_ext(data: bytes) -> str | None:
+    """Определяет тип картинки по первым байтам файла (а не по имени, которое можно подделать)."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    return None
+
+
+def save_image(upload: UploadFile) -> str:
+    """Проверяет и сохраняет картинку в папку uploads. Возвращает имя файла."""
+    data = upload.file.read(settings.max_image_size + 1)
+    if len(data) > settings.max_image_size:
+        raise HTTPException(status_code=413, detail="Картинка больше 5 МБ")
+    ext = detect_image_ext(data)
+    if ext is None:
+        raise HTTPException(status_code=415, detail="Допустимы только PNG, JPEG, GIF и WEBP")
+
+    settings.uploads_dir.mkdir(parents=True, exist_ok=True)
+    filename = f"{uuid4().hex}{ext}"
+    (settings.uploads_dir / filename).write_bytes(data)
+    return filename
+
+
+def delete_image_file(filename: str | None) -> None:
+    if filename:
+        (settings.uploads_dir / filename).unlink(missing_ok=True)

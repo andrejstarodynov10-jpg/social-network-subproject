@@ -1,41 +1,51 @@
-"""Профили пользователей."""
-from typing import Annotated
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
-from fastapi import APIRouter, Query
-
-from .. import services
-from ..deps import CurrentUser
-from ..schemas import PostOut, ProfileUpdateIn, UserOut
-from ..storage import db
+from app.database import get_db
+from app.deps import CurrentUser
+from app.models import Post, User
+from app.schemas import PostOut, UserOut, UserUpdate
+from app.services import post_select, to_post_out
 
 router = APIRouter(prefix="/api/users", tags=["users"])
 
 
-# Путь "/me" объявлен раньше "/{user_id}" намеренно
 @router.patch("/me", response_model=UserOut)
-async def update_my_profile(data: ProfileUpdateIn, me: CurrentUser):
-    changes = data.model_dump(exclude_unset=True)
-    for field, value in changes.items():
-        if value is not None:
-            me[field] = value
-    db.save()
-    return services.user_out(me)
+def update_me(data: UserUpdate, user: CurrentUser, db: Session = Depends(get_db)):
+    # Меняем только те поля, которые пришли (не null)
+    if data.display_name is not None:
+        user.display_name = data.display_name
+    if data.bio is not None:
+        user.bio = data.bio
+    db.commit()
+    db.refresh(user)
+    return user
 
 
 @router.get("/{user_id}", response_model=UserOut)
-async def get_profile(user_id: int, me: CurrentUser):
-    user = services.get_or_404(db.data["users"], user_id, "Пользователь")
-    return services.user_out(user)
+def get_user(user_id: int, user: CurrentUser, db: Session = Depends(get_db)):
+    found = db.get(User, user_id)
+    if found is None:
+        raise HTTPException(status_code=404, detail="Пользователь не найден")
+    return found
 
 
 @router.get("/{user_id}/posts", response_model=list[PostOut])
-async def get_user_posts(
+def user_posts(
     user_id: int,
-    me: CurrentUser,
-    limit: Annotated[int, Query(ge=1, le=100)] = 20,
-    offset: Annotated[int, Query(ge=0)] = 0,
+    user: CurrentUser,
+    db: Session = Depends(get_db),
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
 ):
-    services.get_or_404(db.data["users"], user_id, "Пользователь")
-    posts = [p for p in db.data["posts"] if p["author_id"] == user_id]
-    posts.sort(key=lambda p: (p["created_at"], p["id"]), reverse=True)
-    return [services.post_out(p, me) for p in posts[offset : offset + limit]]
+    if db.get(User, user_id) is None:
+        raise HTTPException(status_code=404, detail="Пользователь не найден")
+    rows = db.execute(
+        post_select(user.id)
+        .where(Post.author_id == user_id)
+        .order_by(Post.created_at.desc(), Post.id.desc())
+        .limit(limit)
+        .offset(offset)
+    ).all()
+    return [to_post_out(row) for row in rows]
