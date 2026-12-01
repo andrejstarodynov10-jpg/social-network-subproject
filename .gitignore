@@ -21,3 +21,4 @@ dist/
 # ОС
 .DS_Store
 Thumbs.db
+.env

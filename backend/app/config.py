@@ -1,31 +1,24 @@
-"""Настройки временного бэкенда."""
 from pathlib import Path
 
-# Папка backend/
-BASE_DIR = Path(__file__).resolve().parent.parent
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
-# Все данные лежат в одном JSON-файле
-DATA_DIR = BASE_DIR / "data"
-DB_PATH = DATA_DIR / "db.json"
 
-# Загруженные картинки новостей
-UPLOADS_DIR = BASE_DIR / "uploads"
+class Settings(BaseSettings):
+    # Настройки читаются из файла .env (он лежит в папке backend, в Git не попадает)
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
-# Сессии: имя cookie и срок жизни (7 суток)
-# Внимание: имя совпадает с параметром session_id в deps.py
-SESSION_COOKIE = "session_id"
-SESSION_MAX_AGE = 7 * 24 * 60 * 60
+    # Адрес базы данных; значение берётся из переменной DATABASE_URL
+    database_url: str
 
-# Картинки новостей
-MAX_IMAGE_BYTES = 5 * 1024 * 1024
-ALLOWED_IMAGE_TYPES = {
-    "image/png": ".png",
-    "image/jpeg": ".jpg",
-    "image/gif": ".gif",
-    "image/webp": ".webp",
-}
+    # Сессии: имя cookie и срок жизни (дни)
+    session_cookie_name: str = "session_id"
+    session_days: int = 7
+    # В разработке (http) False. Когда сайт будет работать по https, ставим True.
+    cookie_secure: bool = False
 
-# CORS: разрешаем фронтенд с localhost / 127.0.0.1 на любом порту.
-# Важно: открывайте фронтенд и обращайтесь к API через один и тот же хост
-# (везде localhost), иначе cookie сессии не будет отправляться.
-CORS_ORIGIN_REGEX = r"^http://(localhost|127\.0\.0\.1)(:\d+)?$"
+    # Папка для картинок новостей (backend/uploads) и ограничение размера (5 МБ)
+    uploads_dir: Path = Path(__file__).resolve().parent.parent / "uploads"
+    max_image_size: int = 5 * 1024 * 1024
+
+
+settings = Settings()

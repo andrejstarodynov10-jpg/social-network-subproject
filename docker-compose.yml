@@ -1,0 +1,25 @@
+# Сервисы проекта. Пока здесь только база данных.
+# На этапе 3 сюда добавятся бэкенд, фронтенд и Nginx.
+services:
+  db:
+    image: postgres:17
+    container_name: social-network-db
+    restart: unless-stopped
+    environment:
+      # Значения берутся из файла .env (он лежит рядом и в Git не попадает)
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    ports:
+      - "5432:5432" # порт компьютера:порт контейнера
+    volumes:
+      # Данные базы хранятся в томе, поэтому не пропадают при перезапуске контейнера
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  postgres_data:
