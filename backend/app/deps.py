@@ -1,35 +1,48 @@
-"""Зависимости FastAPI: определяем, кто делает запрос."""
-import time
+from datetime import datetime, timezone
 from typing import Annotated
 
 from fastapi import Cookie, Depends, HTTPException
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
-from .services import find
-from .storage import db
+from app.config import settings
+from app.database import get_db
+from app.models import User, UserSession
+from app.security import hash_token
 
 
-# Имя параметра совпадает с именем cookie (config.SESSION_COOKIE)
-async def get_current_user(session_id: Annotated[str | None, Cookie()] = None) -> dict:
-    session = db.data["sessions"].get(session_id) if session_id else None
+def get_current_user(
+    db: Session = Depends(get_db),
+    session_id: str | None = Cookie(default=None, alias=settings.session_cookie_name),
+) -> User:
+    """Определяет, кто делает запрос, по cookie сессии. Нет входа — ошибка 401."""
+    if not session_id:
+        raise HTTPException(status_code=401, detail="Требуется вход")
+
+    session = db.scalar(
+        select(UserSession).where(UserSession.token_hash == hash_token(session_id))
+    )
     if session is None:
         raise HTTPException(status_code=401, detail="Требуется вход")
 
-    if session["expires_at"] < time.time():
-        del db.data["sessions"][session_id]
-        db.save()
-        raise HTTPException(status_code=401, detail="Сессия истекла, войдите снова")
+    if session.expires_at < datetime.now(timezone.utc):
+        db.delete(session)  # сессия истекла
+        db.commit()
+        raise HTTPException(status_code=401, detail="Требуется вход")
 
-    user = find(db.data["users"], session["user_id"])
+    user = db.get(User, session.user_id)
     if user is None:
         raise HTTPException(status_code=401, detail="Требуется вход")
     return user
 
 
-async def require_admin(user: Annotated[dict, Depends(get_current_user)]) -> dict:
-    if user["role"] != "admin":
-        raise HTTPException(status_code=403, detail="Нужны права администратора")
+def get_current_admin(user: User = Depends(get_current_user)) -> User:
+    """Пускает только администратора, остальным — ошибка 403."""
+    if user.role != "admin":
+        raise HTTPException(status_code=403, detail="Недостаточно прав")
     return user
 
 
-CurrentUser = Annotated[dict, Depends(get_current_user)]
-AdminUser = Annotated[dict, Depends(require_admin)]
+# Короткие записи для обработчиков: user: CurrentUser, admin: CurrentAdmin
+CurrentUser = Annotated[User, Depends(get_current_user)]
+CurrentAdmin = Annotated[User, Depends(get_current_admin)]

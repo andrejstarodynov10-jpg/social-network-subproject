@@ -1,76 +1,101 @@
-"""Регистрация, вход, выход, текущий пользователь."""
-import time
-from typing import Annotated
+from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Cookie, HTTPException, Response
+from fastapi import APIRouter, Cookie, Depends, HTTPException, Response
+from sqlalchemy import delete, func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
-from .. import config, services
-from ..deps import CurrentUser
-from ..schemas import LoginIn, RegisterIn, UserOut
-from ..security import hash_password, new_session_token, verify_password
-from ..storage import db
+from app.config import settings
+from app.database import get_db
+from app.deps import CurrentUser
+from app.models import User, UserSession
+from app.schemas import UserLogin, UserOut, UserRegister
+from app.security import (
+    DUMMY_HASH,
+    generate_token,
+    hash_password,
+    hash_token,
+    verify_password,
+)
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 
-def start_session(response: Response, user_id: int) -> None:
-    token = new_session_token()
-    db.data["sessions"][token] = {
-        "user_id": user_id,
-        "expires_at": time.time() + config.SESSION_MAX_AGE,
-    }
-    db.save()
+def start_session(db: Session, user: User, response: Response) -> None:
+    """Создаёт сессию в базе и отправляет браузеру cookie с токеном."""
+    token = generate_token()
+    db.add(
+        UserSession(
+            token_hash=hash_token(token),
+            user_id=user.id,
+            expires_at=datetime.now(timezone.utc) + timedelta(days=settings.session_days),
+        )
+    )
+    db.commit()
     response.set_cookie(
-        key=config.SESSION_COOKIE,
+        key=settings.session_cookie_name,
         value=token,
-        max_age=config.SESSION_MAX_AGE,
-        httponly=True,
+        max_age=settings.session_days * 24 * 3600,
+        httponly=True,  # JavaScript не может прочитать cookie (защита от кражи через XSS)
         samesite="lax",
-        path="/",
+        secure=settings.cookie_secure,
     )
 
 
 @router.post("/register", response_model=UserOut, status_code=201)
-async def register(data: RegisterIn, response: Response):
-    taken = any(u["username"].lower() == data.username.lower() for u in db.data["users"])
-    if taken:
-        raise HTTPException(status_code=409, detail="Такой логин уже занят")
+def register(data: UserRegister, response: Response, db: Session = Depends(get_db)):
+    # Логин уникален без учёта регистра
+    taken = db.scalar(select(User.id).where(func.lower(User.username) == data.username.lower()))
+    if taken is not None:
+        raise HTTPException(status_code=409, detail="Логин уже занят")
 
-    user = {
-        "id": db.next_id("users"),
-        "username": data.username,
-        "password_hash": hash_password(data.password),
-        "display_name": data.display_name or data.username,
-        "bio": "",
-        "role": "user",
-        "created_at": services.now_iso(),
-    }
-    db.data["users"].append(user)
-    db.save()
-    start_session(response, user["id"])
-    return services.user_out(user)
+    display_name = (data.display_name or "").strip() or data.username
+    user = User(
+        username=data.username,
+        password_hash=hash_password(data.password),
+        display_name=display_name,
+        bio="",
+        role="user",
+    )
+    db.add(user)
+    try:
+        db.commit()
+    except IntegrityError:
+        # Если два запроса с одним логином пришли одновременно, второй остановит база
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Логин уже занят")
+    db.refresh(user)
+
+    start_session(db, user, response)
+    return user
 
 
 @router.post("/login", response_model=UserOut)
-async def login(data: LoginIn, response: Response):
-    user = next(
-        (u for u in db.data["users"] if u["username"].lower() == data.username.strip().lower()),
-        None,
-    )
-    if user is None or not verify_password(data.password, user["password_hash"]):
+def login(data: UserLogin, response: Response, db: Session = Depends(get_db)):
+    user = db.scalar(select(User).where(func.lower(User.username) == data.username.lower()))
+    if user is None:
+        verify_password(data.password, DUMMY_HASH)  # одинаковое время ответа
         raise HTTPException(status_code=401, detail="Неверный логин или пароль")
-    start_session(response, user["id"])
-    return services.user_out(user)
+    if not verify_password(data.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Неверный логин или пароль")
+
+    start_session(db, user, response)
+    return user
 
 
 @router.post("/logout", status_code=204)
-async def logout(response: Response, session_id: Annotated[str | None, Cookie()] = None):
-    if session_id and session_id in db.data["sessions"]:
-        del db.data["sessions"][session_id]
-        db.save()
-    response.delete_cookie(key=config.SESSION_COOKIE, path="/")
+def logout(
+    response: Response,
+    user: CurrentUser,
+    db: Session = Depends(get_db),
+    session_id: str | None = Cookie(default=None, alias=settings.session_cookie_name),
+):
+    if session_id:
+        db.execute(delete(UserSession).where(UserSession.token_hash == hash_token(session_id)))
+        db.commit()
+    response.delete_cookie(settings.session_cookie_name)
 
 
 @router.get("/me", response_model=UserOut)
-async def me(user: CurrentUser):
-    return services.user_out(user)
+def me(user: CurrentUser):
+    return user

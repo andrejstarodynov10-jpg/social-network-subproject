@@ -1,38 +1,38 @@
-"""Оповещения (объявления для всех пользователей). Создаёт и удаляет только админ."""
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import select
+from sqlalchemy.orm import Session, joinedload
 
-from .. import services
-from ..deps import AdminUser, CurrentUser
-from ..schemas import AnnouncementIn, AnnouncementOut
-from ..storage import db
+from app.database import get_db
+from app.deps import CurrentAdmin, CurrentUser
+from app.models import Announcement
+from app.schemas import AnnouncementCreate, AnnouncementOut
 
 router = APIRouter(prefix="/api/announcements", tags=["announcements"])
 
 
 @router.get("", response_model=list[AnnouncementOut])
-async def list_announcements(me: CurrentUser):
-    items = sorted(
-        db.data["announcements"], key=lambda a: (a["created_at"], a["id"]), reverse=True
-    )
-    return [services.announcement_out(a) for a in items]
+def list_announcements(user: CurrentUser, db: Session = Depends(get_db)):
+    items = db.scalars(
+        select(Announcement)
+        .options(joinedload(Announcement.author))
+        .order_by(Announcement.created_at.desc(), Announcement.id.desc())
+    ).all()
+    return [AnnouncementOut.model_validate(item) for item in items]
 
 
 @router.post("", response_model=AnnouncementOut, status_code=201)
-async def create_announcement(data: AnnouncementIn, admin: AdminUser):
-    announcement = {
-        "id": db.next_id("announcements"),
-        "title": data.title,
-        "text": data.text,
-        "author_id": admin["id"],
-        "created_at": services.now_iso(),
-    }
-    db.data["announcements"].append(announcement)
-    db.save()
-    return services.announcement_out(announcement)
+def create_announcement(data: AnnouncementCreate, admin: CurrentAdmin, db: Session = Depends(get_db)):
+    item = Announcement(title=data.title, text=data.text, author_id=admin.id)
+    db.add(item)
+    db.commit()
+    db.refresh(item)
+    return AnnouncementOut.model_validate(item)
 
 
 @router.delete("/{announcement_id}", status_code=204)
-async def delete_announcement(announcement_id: int, admin: AdminUser):
-    announcement = services.get_or_404(db.data["announcements"], announcement_id, "Оповещение")
-    db.data["announcements"].remove(announcement)
-    db.save()
+def delete_announcement(announcement_id: int, admin: CurrentAdmin, db: Session = Depends(get_db)):
+    item = db.get(Announcement, announcement_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Оповещение не найдено")
+    db.delete(item)
+    db.commit()
